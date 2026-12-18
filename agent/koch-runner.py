@@ -31,7 +31,7 @@ import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 
-AGENT_VERSION = "1.22.2"
+AGENT_VERSION = "1.23.0"
 # FFmpeg global sesi RDP (build Windows Gyan Doshi essentials, terpin
 # versi + SHA256). Instalasi utama dilakukan setup.ps1 ke direktori
 # mesin ini sebelum runner distart; konstanta di sini adalah jalur
@@ -795,6 +795,8 @@ def _is_runtime_state_path(rel_posix: str, creds_dirs: set[str] | None = None) -
     if any(p.lower() in _RUNTIME_STATE_DIRS for p in parts):
         return True
     name = parts[-1].lower()
+    if _runtime_database_name(name):
+        return True
     if name == "creds.json":
         return True
     # File pendamping SQLite WAL: transaksi terbaru bisa hanya ada di
@@ -804,6 +806,13 @@ def _is_runtime_state_path(rel_posix: str, creds_dirs: set[str] | None = None) -
     if name.endswith(("-wal", "-shm", "-journal")):
         return True
     return name.endswith(_RUNTIME_STATE_SUFFIXES + ('.session', '.db3'))
+
+
+def _runtime_database_name(name):
+    name = name.lower()
+    return (name.endswith(('.db','.db3','.sqlite','.sqlite3','.json','.jsonl','.ndjson','.ldb','.rdb','.dbm','.mdb'))
+            and name not in ('package.json','package-lock.json','npm-shrinkwrap.json','tsconfig.json','jsconfig.json',
+                             'creds.json','am_session.json','amprem2_session.json'))
 
 
 def _sqlite_header(path: Path) -> bool:
@@ -865,6 +874,25 @@ def _stage_databases(spec_path: str, staging: str, report_path: str) -> None:
         elif rel.lower().endswith(('.db', '.db3', '.sqlite', '.sqlite3', '.session', '/creds.json')) and not source.stat().st_size:
             raise ValueError('Database atau sesi kosong; snapshot dibatalkan.')
     Path(report_path).write_text(json.dumps(saved), encoding='ascii')
+
+
+def _sqlite_logical_digest(path: Path) -> str:
+    from contextlib import closing
+    import sqlite3
+    digest = hashlib.sha256()
+    with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)) as conn:
+        if conn.execute('PRAGMA integrity_check').fetchmany(2) != [('ok',)]:
+            raise RuntimeError('Database gagal integrity_check.')
+        for line in conn.iterdump():
+            if '__koch_runtime' in line:
+                continue
+            digest.update(line.encode('utf-8', 'surrogatepass'))
+            digest.update(b'\n')
+    return digest.hexdigest()
+
+
+def _runtime_entry_digest(path: Path, sqlite: bool) -> str:
+    return _sqlite_logical_digest(path) if sqlite else _runner_sha256(path)
 
 
 def _snapshot_database(source: Path, destination: Path) -> None:
@@ -1665,6 +1693,11 @@ class KochRunner:
         self._baseline_version_id = ""
         self._delta_thread: threading.Thread | None = None
         self._delta_lock = threading.Lock()
+        self._runtime_lock = threading.RLock()
+        self._runtime_project = None
+        self._runtime_revision = None
+        self._runtime_fingerprint = None
+        self._runtime_files = {}
         self._exit_reason = "shutdown"
         self._auto_start_done = False
         self._auto_start_attempts = 0
@@ -2258,7 +2291,204 @@ class KochRunner:
             downloaded += 1
         return downloaded
 
+    def _state_url(self, project, revision):
+        return f'/api/agent3/project/runtime?project={int(project)}&revision={revision}'
+
+    def _runtime_marker_path(self):
+        return self.project_dir.parent / '.koch-runtime-owner.json'
+
+    def _write_runtime_marker(self):
+        try:
+            self._runtime_marker_path().write_text(json.dumps(
+                {'project': self._runtime_project, 'revision': self._runtime_revision}), encoding='utf-8')
+        except OSError:
+            pass
+
+    def _load_runtime_marker(self):
+        try:
+            data = json.loads(self._runtime_marker_path().read_text(encoding='utf-8'))
+            if isinstance(data.get('project'), int):
+                self._runtime_project = data['project']
+            if isinstance(data.get('revision'), str):
+                self._runtime_revision = data['revision']
+        except (OSError, ValueError, TypeError):
+            pass
+
+    def _runtime_files_from_archive(self, archive):
+        prefix = 'persistent-data/kochengsdex-data/bot-project/'
+        with zipfile.ZipFile(archive) as z:
+            sidecar = 'persistent-data/__koch_runtime.json'
+            if sidecar in z.namelist():
+                data = json.loads(z.read(sidecar))
+                return {str(k): {'seq': int(v.get('seq') or 0), 'digest': str(v.get('digest') or '')}
+                        for k, v in (data.get('files') or {}).items()}
+            result = {}
+            with tempfile.TemporaryDirectory(prefix='koch-runtime-legacy-') as tmp:
+                for info in z.infolist():
+                    if not info.filename.startswith(prefix):
+                        continue
+                    rel = info.filename.removeprefix(prefix)
+                    tmp_path = Path(tmp) / 'entry'
+                    with z.open(info) as src, tmp_path.open('wb') as out:
+                        shutil.copyfileobj(src, out)
+                    result[rel] = {'seq': 1, 'digest': _runtime_entry_digest(tmp_path, _sqlite_header(tmp_path))}
+            return result
+
+    def _load_runtime_manifest(self, project, revision):
+        if not revision or revision == 'new':
+            self._runtime_files = {}
+            return
+        with tempfile.TemporaryDirectory(dir=self.project_dir.parent, prefix='.runtime-load-') as tmp:
+            archive = Path(tmp) / 'runtime.zip'
+            self.panel.download_to(self._state_url(project, revision), archive)
+            self._runtime_files = self._runtime_files_from_archive(archive)
+
+    def _prepare_runtime_for_deploy(self, project, revision):
+        self._load_runtime_marker()
+        # Runner baru belum punya workspace lokal untuk disimpan.
+        # Pulihkan revisi panel di staging sebelum menetapkan pemilik.
+        if self._runtime_project is None and not self.project_dir.exists():
+            return False
+        if self._runtime_project not in (None, project):
+            return False
+        self._runtime_project = project
+        if revision and revision != 'new':
+            if self._runtime_revision and revision != self._runtime_revision:
+                raise RuntimeError('Revisi database berbeda. Workspace lama dipertahankan.')
+            self._runtime_revision = revision
+            if not self._runtime_files:
+                self._load_runtime_manifest(project, revision)
+        elif not self._runtime_revision:
+            self._runtime_revision = 'new'
+        self._save_runtime(skip_if_empty=True)
+        return True
+
+    def _save_runtime(self, force=False, skip_if_empty=False):
+        import zipfile
+        with self._runtime_lock:
+            if not self._runtime_project or not self._runtime_revision:
+                return
+            root = self.project_dir.resolve()
+            if not root.is_dir():
+                raise RuntimeError('Workspace database tidak tersedia.')
+            sources = {}
+            fingerprint = {}
+            creds = _find_creds_dirs(root)
+            def incomplete(exc):
+                raise RuntimeError('Pemindaian database tidak lengkap.') from exc
+            for directory, dirs, files in os.walk(root, onerror=incomplete):
+                dirs[:] = [d for d in dirs if d.lower() not in _REGENERABLE_DIRS and not _is_staging_dir_name(d)
+                           and not (Path(directory)/d).is_symlink() and not d.startswith('.fm-')]
+                for name in files:
+                    path = Path(directory) / name
+                    rel = path.relative_to(root).as_posix()
+                    if (name.lower().endswith(('-wal','-shm','-journal')) or path.is_symlink()
+                            or root not in path.resolve().parents or _is_under_creds_dir(rel,creds)):
+                        continue
+                    sqlite = _sqlite_header(path)
+                    if not sqlite and not _runtime_database_name(name):
+                        continue
+                    stat = path.stat()
+                    wal = Path(str(path)+'-wal')
+                    extra = wal.stat() if sqlite and wal.is_file() else None
+                    fingerprint[rel] = (stat.st_mtime_ns,stat.st_size,extra and extra.st_mtime_ns,extra and extra.st_size)
+                    sources[rel] = (path,sqlite)
+            if not sources:
+                if self._runtime_revision != 'new' and not skip_if_empty:
+                    raise RuntimeError('Database lokal hilang. Versi VPS dipertahankan.')
+                return
+            if not force and fingerprint == self._runtime_fingerprint:
+                return
+            with tempfile.TemporaryDirectory(dir=root.parent,prefix='.runtime-save-') as tmp:
+                archive = Path(tmp)/'runtime.zip'
+                snapdir = Path(tmp)/'snapshots'
+                snapdir.mkdir()
+                entries = {}
+                staged = []
+                for index, (rel, (path, sqlite)) in enumerate(sorted(sources.items())):
+                    snapshot = snapdir / str(index)
+                    if sqlite:
+                        if not path.stat().st_size or not _sqlite_header(path):
+                            raise RuntimeError(f'Database SQLite tidak valid: {rel}')
+                        _snapshot_database(path, snapshot)
+                        digest = _sqlite_logical_digest(snapshot)
+                    else:
+                        before = _runner_sha256(path)
+                        shutil.copyfile(path, snapshot)
+                        if _runner_sha256(snapshot) != before or _runner_sha256(path) != before:
+                            raise RuntimeError(f'Data berubah saat disalin: {rel}')
+                        digest = before
+                    prior = self._runtime_files.get(rel) or {}
+                    seq = int(prior.get('seq') or 0)
+                    if prior.get('digest') != digest:
+                        seq += 1
+                    entries[rel] = {'seq': seq, 'digest': digest}
+                    staged.append((rel, snapshot))
+                manifest_bytes = json.dumps({'format': 'koch-runtime-v1', 'files': entries},
+                                            sort_keys=True, separators=(',', ':')).encode()
+                with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED, compresslevel=2) as z:
+                    z.writestr('persistent-data/__koch_runtime.json', manifest_bytes)
+                    for rel, snapshot in staged:
+                        z.write(snapshot, 'persistent-data/kochengsdex-data/bot-project/' + rel)
+                digest = hashlib.sha256(manifest_bytes).hexdigest()
+                response = self.panel.upload_file(self._state_url(self._runtime_project, self._runtime_revision), archive, timeout=90)
+                if not response.get('ok') or response.get('revision') != digest:
+                    raise RuntimeError('VPS belum mengonfirmasi database.')
+                self._runtime_revision = digest
+                self._runtime_files = entries
+                self._runtime_fingerprint = fingerprint
+                self._write_runtime_marker()
+
+    def _restore_runtime(self, staging, project, revision):
+        import zipfile
+        if not revision or revision == 'new':
+            return
+        if not re.fullmatch('[a-f0-9]{64}', revision):
+            raise RuntimeError('Revisi database tidak valid.')
+        prefix = 'persistent-data/kochengsdex-data/bot-project/'
+        sidecar = 'persistent-data/__koch_runtime.json'
+        with tempfile.TemporaryDirectory(dir=staging.parent, prefix='.runtime-fetch-') as tmp:
+            archive = Path(tmp) / 'runtime.zip'
+            self.panel.download_to(self._state_url(project, revision), archive)
+            with zipfile.ZipFile(archive) as z:
+                actual = hashlib.sha256(z.read(sidecar)).hexdigest() if sidecar in z.namelist() else _runner_sha256(archive)
+                if actual != revision:
+                    raise RuntimeError('Checksum database VPS tidak cocok.')
+                files_map = self._runtime_files_from_archive(archive)
+                for info in z.infolist():
+                    if info.filename == sidecar:
+                        continue
+                    rel = info.filename.removeprefix(prefix)
+                    dest = staging / rel
+                    if (not info.filename.startswith(prefix) or not info.file_size or ':' in rel or '\\' in rel
+                            or '..' in rel.split('/') or staging.resolve() not in dest.resolve().parents):
+                        raise RuntimeError('Entri database tidak aman.')
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    incoming = Path(tmp) / 'incoming'
+                    with z.open(info) as src, incoming.open('wb') as out:
+                        shutil.copyfileobj(src, out)
+                    sqlite = _sqlite_header(incoming)
+                    expected = files_map.get(rel) or {}
+                    if _runtime_entry_digest(incoming, sqlite) != expected.get('digest'):
+                        raise RuntimeError(f'Digest database tidak cocok: {rel}')
+                    if sqlite:
+                        _snapshot_database(incoming, dest)
+                    elif _runtime_database_name(dest.name):
+                        os.replace(incoming, dest)
+                    else:
+                        raise RuntimeError('Format data runtime tidak didukung.')
+                    if not dest.stat().st_size:
+                        raise RuntimeError('Database hasil restore kosong.')
+                self._runtime_files = files_map
+                self._runtime_project, self._runtime_revision = project, revision
+                self._write_runtime_marker()
+
     def ensure_project_files(self) -> None:
+        with self._runtime_lock:
+            self._save_runtime()
+            self._deploy_project_files()
+
+    def _deploy_project_files(self) -> None:
         """Deploy dari storage panel: manifest -> arsip -> verifikasi -> swap.
 
         File Manager website adalah satu-satunya sumber project
@@ -2287,6 +2517,7 @@ class KochRunner:
             f"Manifest diterima dalam {time.monotonic() - started:.1f} detik: {len(files)} file "
             f"({total / 1048576:.2f} MB)" + (f", versi project {version_id[:12]}" if version_id else "") + "."
         )
+        same_owner = self._prepare_runtime_for_deploy(manifest.get('project_id'), manifest.get('runtime_revision'))
         self.emit("Menyiapkan direktori project...")
         staging = self.project_dir.parent / f"{self.project_dir.name}.staging-{os.getpid()}"
         if staging.exists():
@@ -2380,7 +2611,10 @@ class KochRunner:
         # Pertahankan dependency terpasang (root dan subfolder aplikasi)
         # agar Start berikutnya tidak menginstal ulang tanpa kebutuhan;
         # kecocokan manifest diperiksa ensure_deps via state-hash.
-        self._preserve_runtime_state(staging, {str(e.get('path') or '').replace('\\', '/') for e in files})
+        project = manifest.get('project_id')
+        if same_owner:
+            self._preserve_runtime_state(staging, {str(e.get('path') or '').replace('\\', '/') for e in files})
+        self._restore_runtime(staging, project, self._runtime_revision if same_owner else manifest.get('runtime_revision'))
         self._verify_restored_databases(staging)
         self._verify_restored_sessions(staging)
         preserved: list[str] = []
@@ -2416,6 +2650,16 @@ class KochRunner:
         confirmed = self._confirm_project_version(version_id, manifest.get("generation"))
         if not confirmed and manifest.get('project_id'):
             raise RuntimeError('Versi workspace belum dikonfirmasi panel. Start dibatalkan; salinan sebelumnya dipertahankan.')
+        if not same_owner:
+            self._runtime_project = project
+            self._runtime_revision = manifest.get('runtime_revision') or 'new'
+            self._runtime_files = {}
+            self._write_runtime_marker()
+        elif not self._runtime_project:
+            self._runtime_project = project
+            self._runtime_revision = self._runtime_revision or 'new'
+            self._write_runtime_marker()
+        self._runtime_fingerprint = None
         self._set_project_baseline(files, version_id)
         if previous.exists() and confirmed:
             shutil.rmtree(previous, ignore_errors=True)
@@ -2813,11 +3057,12 @@ class KochRunner:
         """Satu thread watcher per runner (bukan per file)."""
         last_error_emit = 0.0
         while not self._shutdown.is_set():
-            if self._shutdown.wait(20):
+            if self._shutdown.wait(10):
                 break
             if self._project_baseline is None or self._command_busy():
                 continue
             try:
+                self._save_runtime()
                 self._sync_project_delta()
             except Exception as exc:  # watcher tidak boleh mematikan runner
                 now = time.monotonic()
@@ -4766,6 +5011,10 @@ class KochRunner:
         self.emit(f"Bot process exited with code {code}{signal_note}.")
 
     def stop_bot(self) -> None:
+        self._stop_process()
+        self._save_runtime(force=True)
+
+    def _stop_process(self) -> None:
         # Stop eksplisit (perintah user / stop-check) adalah keputusan akhir
         # untuk sesi ini: auto-start TIDAK boleh menyalakan bot kembali
         # setelahnya. Tanpa ini, loop utama meluncurkan auto-start lagi
@@ -4790,8 +5039,8 @@ class KochRunner:
                 pass
         try:
             proc.wait(timeout=10)
-        except Exception:
-            pass
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError('Proses bot masih menulis data; Stop dibatalkan.') from exc
         with self._bot_lock:
             if self._bot_proc is proc:
                 self._bot_proc = None
@@ -5073,6 +5322,7 @@ class KochRunner:
         # instalasi ke venv sebenarnya berhasil.
         runtime, cmd, base = self.build_start_command(runtime_cfg, entry_cfg)
         self._prestart_pending = False
+        self._save_runtime(force=True)
         self.emit("Menyiapkan proses bot...")
         self.emit("Bot akan segera dijalankan...")
         self.emit("Menjalankan bot...")
@@ -5396,15 +5646,17 @@ class KochRunner:
                 continue
             self.emit(f"Perintah diterima: stop (via stop-check saat sibuk, id={command.get('id')})")
             self._stop_requested.set()
+            error = None
             try:
                 self.stop_bot()
             except Exception as exc:
+                error = str(exc)[:400]
                 self.emit(f"stop_bot gagal: {type(exc).__name__}: {exc}", "stderr")
             try:
                 self.panel.call401_as_none(
                     "POST",
                     "/api/agent3/result",
-                    {"command_id": command.get("id"), "ok": True, "error": None, "status": self._status_block()},
+                    {"command_id": command.get("id"), "ok": error is None, "error": error, "status": self._status_block()},
                 )
             except Exception:
                 pass

@@ -234,10 +234,10 @@ function Get-PersistentFingerprint {
           if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
           $count++
           if ($file.LastWriteTimeUtc.Ticks -gt $latestTicks) { $latestTicks = $file.LastWriteTimeUtc.Ticks }
-          if ($count -ge 20000) { break }
+          if ($count -gt 50000) { break }
         } catch { continue }
       }
-      if ($count -ge 20000) { break }
+      if ($count -gt 50000) { break }
     }
     $fingerprint = "$count|$latestTicks"
     $script:PersistentFingerprintGood = $fingerprint
@@ -514,7 +514,7 @@ function Sync-PersistentData {
       # penting (session/db) PALING DEPAN, jadi cap berhenti pada file
       # biasa; file penting tidak pernah dikorbankan oleh cap jumlah ini
       # selama jumlah gabungan belum mencapai batas panel.
-      if ($selected.Count -ge 4900 -and -not $candidate.Important) {
+      if ($selected.Count -ge 45000 -and -not $candidate.Important) {
         $skippedCapOther++
         $skippedCapOtherBytes += $candidate.Length
         continue
